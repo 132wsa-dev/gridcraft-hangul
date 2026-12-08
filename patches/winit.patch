@@ -1,0 +1,196 @@
+diff --git a/src/platform_impl/macos/ime_document.rs b/src/platform_impl/macos/ime_document.rs
+index cdd810f13300aa53d9e5ac097cdfd1bbbdc48049..f1f7d5602349b9d1fb19886e461830881fb889e6 100644
+--- a/src/platform_impl/macos/ime_document.rs
++++ b/src/platform_impl/macos/ime_document.rs
+@@ -15,7 +15,7 @@ use super::ImeDeleteSurrounding;
+ /// Text kept for replacements, in characters.
+ const KEPT_CHARS: usize = 256;
+ 
+-#[derive(Debug, Default)]
++#[derive(Clone, Debug, Default)]
+ pub(super) struct ImeDocument {
+     /// The text inserted since the last reset; the caret is at its end.
+     typed: String,
+@@ -104,6 +104,21 @@ fn utf16_len(text: &str) -> usize {
+     text.chars().map(char::len_utf16).sum()
+ }
+ 
++/// Whether `text` is Hangul (syllables or jamo), as Korean input methods type it.
++pub(super) fn is_hangul(text: &str) -> bool {
++    !text.is_empty()
++        && text.chars().all(|c| {
++            matches!(
++                c,
++                '\u{1100}'..='\u{11FF}'
++                    | '\u{3130}'..='\u{318F}'
++                    | '\u{A960}'..='\u{A97F}'
++                    | '\u{AC00}'..='\u{D7AF}'
++                    | '\u{D7B0}'..='\u{D7FF}'
++            )
++        })
++}
++
+ /// What to do with text an input method inserts while there's no composition to commit.
+ #[derive(Debug, PartialEq, Eq)]
+ pub(super) enum PlainInsert {
+@@ -233,4 +248,27 @@ mod tests {
+         assert_eq!(plain_insert("\r", Some("\r")), PlainInsert::Ignore);
+         assert_eq!(plain_insert("", None), PlainInsert::Ignore);
+     }
++
++    #[test]
++    fn hangul_is_syllables_and_jamo() {
++        for text in ["한", "ㅎ", "한글", "ㄱ", "ㅏ"] {
++            assert!(is_hangul(text), "{text}");
++        }
++        for text in ["", " ", "a", "한 ", "1", "，", "日"] {
++            assert!(!is_hangul(text), "{text:?}");
++        }
++    }
++
++    #[test]
++    fn a_restored_document_forgets_text_that_never_reached_the_app() {
++        // The first key's fallback is retried with the document as it was before it.
++        let mut document = typed("가");
++        let before = document.clone();
++        document.insert("ㅎ");
++        document = before;
++        let caret = document.caret();
++        // The retried composition replaces the fallback's letter, which the app never got: no
++        // deletion, or the app would delete the 가 before it.
++        assert_eq!(document.replace(Some((caret, 1))), None);
++    }
+ }
+diff --git a/src/platform_impl/macos/ime_startup.rs b/src/platform_impl/macos/ime_startup.rs
+index 04d63fa015d4dbd8f9babc45a475cb85cf12085c..92d94e1604a5a1d6ae05dea762a077e9acfab3d8 100644
+--- a/src/platform_impl/macos/ime_startup.rs
++++ b/src/platform_impl/macos/ime_startup.rs
+@@ -45,6 +45,12 @@ impl ImeStartup {
+         }
+     }
+ 
++    /// Whether the text this key inserted so far is the fallback `finish` may retry: the key sends
++    /// it as `KeyboardInput` unless the retry replaces it.
++    pub fn is_fallback(&self) -> bool {
++        self.batch.as_ref().is_some_and(|batch| batch.inserted)
++    }
++
+     // A preedit, command or unmark callback means AppKit already handled this batch.
+     pub fn other_callback(&mut self) {
+         self.batch = None;
+@@ -156,4 +162,16 @@ mod tests {
+         s.reset();
+         assert!(!s.finish(id, true));
+     }
++
++    #[test]
++    fn the_fallback_is_known_until_finish_takes_it() {
++        let mut s = ImeStartup::default();
++        let id = s.begin(KO, "ㅎ", true);
++        assert!(!s.is_fallback());
++        s.insert("ㅎ");
++        assert!(s.is_fallback());
++        assert!(s.finish(id, true));
++        // The retry's own text is not the fallback.
++        assert!(!s.is_fallback());
++    }
+ }
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index cfeca1e957eb5e09aa0791225f5fc6c1a1c5842b..ee2db9dda470dfb1b62cf11fe9313d887aa53ea0 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -22,7 +22,7 @@ use super::event::{
+     code_to_key, code_to_location, create_key_event, event_mods, lalt_pressed, ralt_pressed,
+     scancode_to_physicalkey, KeyEventExtra,
+ };
+-use super::ime_document::{plain_insert, ImeDocument, PlainInsert};
++use super::ime_document::{is_hangul, plain_insert, ImeDocument, PlainInsert};
+ use super::ime_startup::ImeStartup;
+ use super::window::WinitWindow;
+ use super::DEVICE_ID;
+@@ -519,7 +519,22 @@ declare_class!(
+                 // (`，` for `,`), an ideographic space, an accent picked from the press-and-hold
+                 // menu with a digit.
+                 let key_characters = self.ivars().key_characters.borrow().clone();
+-                match plain_insert(&string, key_characters.as_deref()) {
++                let mut insert = plain_insert(&string, key_characters.as_deref());
++                // GridCraft patch: Apple Korean can compose without marked text, inserting the
++                // syllable with `insertText:replacementRange:` and replacing it at the next key.
++                // The jamo that starts a syllable is the key's own text, but `keyDown:` sends no
++                // `KeyboardInput` for a key that also committed the syllable before it (or turned
++                // IME on), so the jamo was lost and the next replacement deleted that syllable
++                // instead: each syllable overwrote the one before. Hangul is committed as the rest
++                // of the composition is, and so is any key text after a commit of the same key.
++                // The first key's fallback, which `ImeStartup` may retry, stays key text.
++                if insert == PlainInsert::KeyText
++                    && !self.ivars().ime_startup.borrow().is_fallback()
++                    && (is_hangul(&string) || self.ivars().committed_in_key_down.get())
++                {
++                    insert = PlainInsert::Commit;
++                }
++                match insert {
+                     PlainInsert::KeyText => {
+                         let delete = self.replaced(replacement_range);
+                         // The deletion goes before the key's `KeyboardInput`, which `keyDown:`
+@@ -628,6 +643,7 @@ declare_class!(
+                 self.ivars().in_key_down.set(true);
+                 self.ivars().key_interpreted.set(false);
+                 let outer_key = self.ivars().key_characters.replace(Some(characters));
++                let document_before = self.ivars().ime_document.borrow().clone();
+                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
+ 
+                 let same_context = self.ivars().ime_allowed.get()
+@@ -638,6 +654,11 @@ declare_class!(
+                     && self.ime_retry_has_focus();
+                 let retry = self.ivars().ime_startup.borrow_mut().finish(serial, same_context);
+                 if retry {
++                    // GridCraft patch: the fallback's text never reaches the app (its
++                    // `KeyboardInput` would follow this), so the document forgets it too. The
++                    // retried composition replaces it, and the deletion that goes with that would
++                    // otherwise delete the app's text before it.
++                    *self.ivars().ime_document.borrow_mut() = document_before;
+                     unsafe { self.interpretKeyEvents(&events_for_nsview) };
+                 }
+                 self.ivars().key_characters.replace(outer_key);
+diff --git a/tests/ime_patches.rs b/tests/ime_patches.rs
+index 59aee99ba79b33d82999929dc8481708424eeec0..1f9140fee618b0f73eb842ec6659814567ad1f2c 100644
+--- a/tests/ime_patches.rs
++++ b/tests/ime_patches.rs
+@@ -544,12 +544,36 @@ fn macos_text_inserted_outside_a_key_press_is_committed() {
+     let view = source("macos/view.rs");
+     let insert_text = view_method(&view, "fn insert_text(");
+     assert!(
+-        insert_text.contains("match plain_insert(&string, key_characters.as_deref()) {")
++        insert_text.contains("plain_insert(&string, key_characters.as_deref());")
++            && insert_text.contains("match insert {")
+             && insert_text.contains("PlainInsert::Commit if self.ivars().ime_allowed.get() => {"),
+         "text inserted outside a key press is dropped"
+     );
+ }
+ 
++#[test]
++fn macos_korean_composed_without_marked_text_keeps_every_jamo() {
++    // Apple Korean can compose without marked text: `insertText:replacementRange:` inserts the
++    // syllable and replaces it at the next key. The jamo that starts the next syllable is the
++    // key's own text, but its key also committed the syllable before it, so `keyDown:` sent no
++    // `KeyboardInput` and the jamo was lost; the next replacement then deleted the syllable
++    // before it, and each syllable overwrote the one before. Hangul is committed, and so is key
++    // text after a commit of the same key; the retried first-key fallback forgets the text it
++    // replaces, which never reached the app (GridCraft patch).
++    let view = source("macos/view.rs");
++    let insert_text = view_method(&view, "fn insert_text(");
++    assert!(
++        insert_text.contains("is_hangul(&string) || self.ivars().committed_in_key_down.get()")
++            && insert_text.contains("!self.ivars().ime_startup.borrow().is_fallback()"),
++        "Hangul inserted without marked text is sent as key text that keyDown may drop"
++    );
++    let key_down = view_method(&view, "fn key_down(");
++    assert!(
++        key_down.contains("*self.ivars().ime_document.borrow_mut() = document_before;"),
++        "the first-key retry deletes text the app never got"
++    );
++}
++
+ #[test]
+ fn macos_text_typed_without_a_composition_is_committed() {
+     // Chinese input methods type full-width punctuation (`，` for `,`) and Japanese ones an

@@ -1,0 +1,218 @@
+diff --git a/crates/ui-egui/tests/it/ime_composition.rs b/crates/ui-egui/tests/it/ime_composition.rs
+index 8d0d4c2ffe92d9d2571e194c7047baa04e115eb8..837e70831573986105c348a87d8ffff35faa8c6c 100644
+--- a/crates/ui-egui/tests/it/ime_composition.rs
++++ b/crates/ui-egui/tests/it/ime_composition.rs
+@@ -121,16 +121,209 @@ fn ime_commit_opens_editor_with_committed_text() {
+     assert_eq!(ed.caret, ed.text.chars().count(), "the caret should sit after the committed text");
+ }
+ 
+-/// A preedit is not text yet: it must not open the editor on its own, only the commit does.
++/// A preedit shows in the cell while it is composed, and the commit replaces it: the preedit is
++/// the input method's spelling, never text of its own.
+ #[test]
+-fn ime_preedit_does_not_seed_editor() {
++fn ime_preedit_shows_in_the_cell_and_the_commit_replaces_it() {
+     let mut h = fixture();
+     h.input_mut().events.push(Event::Ime(ImeEvent::Preedit { text: "zh".into(), active_range_chars: Some(0..2) }));
+     h.run_steps(2);
+-    assert!(h.state().editor.is_none(), "a preedit must not seed the editor on its own");
++    assert_eq!(editor_text(&h).as_deref(), Some("zh"), "the composition is shown in the cell being typed over");
+     h.input_mut().events.push(Event::Ime(ImeEvent::Commit("张".into())));
+     h.run_steps(2);
+-    assert_eq!(editor_text(&h).as_deref(), Some("张"), "the commit after a preedit opens the editor");
++    assert_eq!(editor_text(&h).as_deref(), Some("张"), "the commit replaces the preedit");
++}
++
++/// One frame of input-method events.
++fn ime_frame(h: &mut Harness, events: &[ImeEvent]) {
++    h.input_mut().events.extend(events.iter().cloned().map(Event::Ime));
++    h.step();
++}
++
++fn preedit(text: &str) -> ImeEvent {
++    ImeEvent::Preedit { text: text.into(), active_range_chars: None }
++}
++
++fn commit(text: &str) -> ImeEvent {
++    ImeEvent::Commit(text.into())
++}
++
++/// "한글" as the Korean input method types it over a selected cell. A syllable is committed only
++/// when the next one starts, so the commit of 한 arrives with the preedit of ㄱ already open.
++fn type_hangeul(h: &mut Harness) {
++    for frame in [&[preedit("ㅎ")][..], &[preedit("하")], &[preedit("한")], &[commit("한"), preedit("ㄱ")], &[preedit("그")], &[preedit("글")]]
++    {
++        ime_frame(h, frame);
++        let ime = h.output().platform_output.ime.as_ref().expect("the composition keeps an IME owner");
++        assert!(!ime.should_interrupt_composition, "a composition still in flight was interrupted after {frame:?}");
++    }
++}
++
++/// A key event with no modifiers.
++fn key(key: egui::Key, pressed: bool) -> Event {
++    Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }
++}
++
++fn value_at(h: &Harness, a1: &str) -> gridcraft_engine::core::Value {
++    let at = CellRef::parse(a1).unwrap();
++    h.state().session.active().and_then(|d| d.wb.active().map(|s| s.value(at))).unwrap()
++}
++
++/// Opening the in-cell editor moves keyboard focus off the grid, and egui interrupts the input
++/// method on a focus change. Korean always has the next syllable composing when a commit opens
++/// the editor, so the hand-over must not happen mid-composition (#4335, #1627).
++#[test]
++fn korean_typed_over_a_selected_cell_keeps_composing() {
++    let mut h = fixture();
++    type_hangeul(&mut h);
++    h.step();
++    let ime = h.output().platform_output.ime.as_ref().expect("the composition keeps an IME owner");
++    assert!(!ime.should_interrupt_composition, "the composition was interrupted once it was idle");
++    assert_eq!(editor_text(&h).as_deref(), Some("한글"), "the committed syllable and the one being composed both show");
++}
++
++/// Enter after the last syllable enters the word, as typing does.
++#[test]
++fn korean_word_typed_over_a_cell_is_entered_whole() {
++    let mut h = fixture();
++    type_hangeul(&mut h);
++    h.input_mut().events.push(Event::Ime(commit("글")));
++    h.input_mut().events.push(key(egui::Key::Enter, true));
++    h.step();
++    h.input_mut().events.push(key(egui::Key::Enter, false));
++    h.run_steps(2);
++    assert!(h.state().editor.is_none(), "Enter ends the edit");
++    assert_eq!(value_at(&h, "A1"), gridcraft_engine::core::Value::text("한글"));
++    assert_eq!(h.state().session.active().map(|d| d.selection.active.a1()), Some("A2".to_string()), "Enter moves down");
++}
++
++/// Once the composition is idle the cell editor takes the keyboard, so a space and the next
++/// word go on in the editor itself.
++#[test]
++fn korean_typing_goes_on_in_the_cell_editor_after_a_space() {
++    let mut h = fixture();
++    type_hangeul(&mut h);
++    h.input_mut().events.push(Event::Ime(commit("글")));
++    h.input_mut().events.push(key(egui::Key::Space, true));
++    h.input_mut().events.push(Event::Text(" ".into()));
++    h.run_steps(2);
++    assert_eq!(editor_text(&h).as_deref(), Some("한글 "), "the space follows the word");
++    let editor_id = egui::Id::unique("gridcraft.cell_editor");
++    assert_eq!(h.ctx.memory(|m| m.focused()), Some(editor_id), "the cell editor has the keyboard");
++    ime_frame(&mut h, &[preedit("ㅇ")]);
++    ime_frame(&mut h, &[preedit("이")]);
++    ime_frame(&mut h, &[commit("이")]);
++    h.run_steps(2);
++    assert_eq!(editor_text(&h).as_deref(), Some("한글 이"), "the cell editor composes the next word itself");
++}
++
++/// A click on another cell mid-composition enters what the cell shows, as Excel does. The UI
++/// runtime interrupts the composition at the press, and the input method's late commit of the
++/// preedit is dropped until the OS reports the reset done: it is not typing in the cell clicked.
++#[test]
++fn clicking_another_cell_mid_composition_enters_the_word_once() {
++    let mut h = fixture();
++    type_hangeul(&mut h);
++    let geo = h.state().grid.geo.clone().expect("the grid has been drawn");
++    let pos = {
++        let sheet = h.state().session.active().unwrap().wb.active().unwrap();
++        geo.mirror_rect(geo.cell_rect(sheet, CellRef::parse("C3").unwrap())).center()
++    };
++    h.input_mut().events.push(Event::PointerMoved(pos));
++    h.input_mut().events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
++    h.step();
++    let reset = h.output().platform_output.ime.as_ref().and_then(|ime| ime.reset_request).expect("the press interrupts the composition");
++    h.input_mut().events.push(Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
++    h.run_steps(2);
++    assert!(h.state().editor.is_none(), "the click ends the edit");
++    assert_eq!(value_at(&h, "A1"), gridcraft_engine::core::Value::text("한글"));
++    assert_eq!(h.state().session.active().map(|d| d.selection.active.a1()), Some("C3".to_string()));
++    ime_frame(&mut h, &[commit("글")]);
++    h.input_mut().events.push(Event::ImeResetCompleted { request_id: reset });
++    h.run_steps(2);
++    assert!(h.state().editor.is_none(), "the late commit of the entered preedit types nothing");
++    assert_eq!(value_at(&h, "C3"), gridcraft_engine::core::Value::Empty);
++    // The next composition is typing again.
++    ime_frame(&mut h, &[preedit("ㄴ")]);
++    assert_eq!(editor_text(&h).as_deref(), Some("ㄴ"));
++}
++
++/// An input method that deletes text around the composition (macOS, Wayland) deletes committed
++/// text before it; the syllable being composed stays.
++#[test]
++fn delete_surrounding_keeps_the_held_composition() {
++    let mut h = fixture();
++    type_hangeul(&mut h);
++    ime_frame(&mut h, &[ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 }]);
++    assert_eq!(editor_text(&h).as_deref(), Some("글"));
++    ime_frame(&mut h, &[commit("글")]);
++    assert_eq!(editor_text(&h).as_deref(), Some("글"), "the commit replaces the composition, not the text before it");
++}
++
++fn delete_bytes(before_bytes: usize) -> ImeEvent {
++    ImeEvent::DeleteSurroundingBytes { before_bytes, after_bytes: 0 }
++}
++
++/// "한글" as Apple Korean types it on macOS when it composes without marked text: each key
++/// replaces the syllable before the caret (a byte-counted deletion, then a commit), and the key
++/// that starts a syllable commits the one before it and then its own jamo.
++fn type_hangeul_without_preedit(h: &mut Harness) {
++    for frame in [
++        &[commit("ㅎ")][..],
++        &[delete_bytes(3), commit("하")],
++        &[delete_bytes(3), commit("한")],
++        &[delete_bytes(3), commit("한"), commit("ㄱ")],
++        &[delete_bytes(3), commit("그")],
++        &[delete_bytes(3), commit("글")],
++    ] {
++        ime_frame(h, frame);
++        let ime = h.output().platform_output.ime.as_ref().expect("the composition keeps an IME owner");
++        assert!(!ime.should_interrupt_composition, "a composition still in flight was interrupted after {frame:?}");
++    }
++}
++
++/// Apple Korean on macOS can compose with replacements instead of a preedit. The grid holds
++/// those too, each replacing the syllable it names, and Enter enters the word.
++#[test]
++fn korean_composed_by_replacements_over_a_cell_is_entered_whole() {
++    let mut h = fixture();
++    type_hangeul_without_preedit(&mut h);
++    assert_eq!(editor_text(&h).as_deref(), Some("한글"), "each replacement replaces only the syllable before it");
++    h.input_mut().events.extend([Event::Ime(delete_bytes(3)), Event::Ime(commit("글")), key(egui::Key::Enter, true)]);
++    h.step();
++    h.input_mut().events.push(key(egui::Key::Enter, false));
++    h.run_steps(2);
++    assert!(h.state().editor.is_none(), "Enter ends the edit");
++    assert_eq!(value_at(&h, "A1"), gridcraft_engine::core::Value::text("한글"));
++}
++
++/// The same replacements reach the cell editor once it has the keyboard (after F2 or a
++/// double-click): it deletes the bytes before the caret and types the commit.
++#[test]
++fn korean_composed_by_replacements_in_the_cell_editor() {
++    let mut h = fixture();
++    h.key_press(egui::Key::F2);
++    h.run_steps(2);
++    assert_eq!(editor_text(&h).as_deref(), Some(""), "F2 opens the editor");
++    type_hangeul_without_preedit(&mut h);
++    h.run_steps(2);
++    assert_eq!(editor_text(&h).as_deref(), Some("한글"));
++}
++
++/// Backspace with nothing composing deletes from the text typed so far, in the cell editor.
++#[test]
++fn backspace_after_a_korean_syllable_deletes_it() {
++    let mut h = fixture();
++    type_hangeul(&mut h);
++    // The input method takes the Backspace that erases the jamo it is composing; it never
++    // reaches the app, only the shrinking preedit does.
++    ime_frame(&mut h, &[preedit("그")]);
++    ime_frame(&mut h, &[preedit("ㄱ")]);
++    ime_frame(&mut h, &[preedit("")]);
++    assert_eq!(editor_text(&h).as_deref(), Some("한"), "the composition is gone, the committed syllable stays");
++    h.key_press(egui::Key::Backspace);
++    h.run_steps(2);
++    assert_eq!(editor_text(&h).as_deref(), Some(""), "the next Backspace deletes the committed syllable");
+ }
+ 
+ /// Plain ASCII never composes, so `Event::Text` still seeds the editor exactly as before.

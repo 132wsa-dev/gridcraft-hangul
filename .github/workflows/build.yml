@@ -1,0 +1,114 @@
+name: 한글 수정판 빌드
+
+on:
+  # 매일 한 번, 공식 GridCraft에 새 정식 버전이 나왔는지 확인해요 (한국 시간 새벽 2시 23분).
+  schedule:
+    - cron: "23 17 * * *"
+  workflow_dispatch:
+    inputs:
+      gridcraft_ref:
+        description: "GridCraft 버전(태그)이나 커밋. 비우면 최신 정식 버전"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths: ["patches/**", "build.sh", ".github/workflows/build.yml"]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.gridcraft_ref }}
+        run: |
+          set -euo pipefail
+          ref="${INPUT_REF:-}"
+          if [ -z "$ref" ]; then
+            ref="$(git ls-remote --tags --refs https://github.com/storytold/gridcraft.git 'v*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          fi
+          [ -n "$ref" ] || { echo "GridCraft 정식 버전을 찾지 못했어요."; exit 1; }
+          # 같은 공식 버전이라도 수정(patches, build.sh)이 바뀌면 새로 빌드해요.
+          rev="$(git log -1 --format=%h -- patches build.sh)"
+          tag="${ref}-hangul.${rev}"
+          build=true
+          if gh release view "$tag" >/dev/null 2>&1; then build=false; fi
+          {
+            echo "ref=$ref"
+            echo "tag=$tag"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "GridCraft $ref → $tag (빌드: $build)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: macos-14
+    timeout-minutes: 150
+    env:
+      REF: ${{ needs.check.outputs.ref }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ needs.check.outputs.ref }}
+          restore-keys: cargo-
+      - name: 빌드
+        env:
+          WORK: ${{ runner.temp }}/work
+        run: bash build.sh "$REF"
+      - name: 릴리스
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(cat dist/VERSION)"
+          commit="$(cat dist/GRIDCRAFT_COMMIT)"
+          cat > dist/notes.md <<EOF
+          공식 GridCraft ${version} (${REF}, 커밋 ${commit:0:8})에 한글 입력 수정을 적용한 **비공식** 빌드예요.
+
+          **설치**
+          1. 아래 GridCraft-Hangul-…-macos-arm64.zip 을 내려받아 압축을 풀어요.
+          2. 나온 "GridCraft Hangul" 앱을 응용 프로그램 폴더로 옮겨요.
+          3. 처음 열 때 막히면 시스템 설정 → 개인정보 보호 및 보안 맨 아래의 "그래도 열기"를 눌러요.
+
+          Apple Silicon(M1 이후) 맥 전용이에요. 공식 GridCraft와 따로 설치되고, 앱 안의 업데이트는 받지 마세요(공식판으로 바뀌어 수정이 사라질 수 있어요).
+          EOF
+          gh release create "$TAG" dist/*.zip --title "GridCraft ${version} 한글 수정판" --notes-file dist/notes.md --target "$GITHUB_SHA"
+      - name: 실패 알림
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="한글 수정판 빌드 실패: GridCraft ${REF}"
+          open="$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq 'length')"
+          if [ "$open" = "0" ]; then
+            gh issue create --title "$title" --body "GridCraft ${REF}에 한글 입력 수정을 적용하거나 빌드하지 못했어요. 공식 코드가 바뀌어 patches/ 를 맞춰야 할 가능성이 커요.
+
+          기록: ${RUN_URL}
+
+          이전 수정판은 Releases에서 계속 받을 수 있어요."
+          fi

@@ -1,0 +1,354 @@
+diff --git a/crates/ui-egui/src/app/input.rs b/crates/ui-egui/src/app/input.rs
+index 45a7c5f46d2758c59f9af6b1e218b701d19f4d47..9e2b849279e1b687cbf54716e9ee97ee359c2154 100644
+--- a/crates/ui-egui/src/app/input.rs
++++ b/crates/ui-egui/src/app/input.rs
+@@ -3,6 +3,7 @@ use super::{SheetApp, control};
+ impl SheetApp {
+     /// Records capture geometry from the fresh raw frame, then offers exactly one pending synthetic batch and tracks whether it was applied.
+     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
++        crate::grid::ime_log_raw(raw);
+         // Capture geometry from this frame's real input before any synthetic event is added. This
+         // runs on every native frame, including hidden/minimized logic-only ticks, so a resize,
+         // DPI/zoom change, Wayland frame without `inner_rect`, or minimize/restore is recorded
+diff --git a/crates/ui-egui/src/grid.rs b/crates/ui-egui/src/grid.rs
+index 47a344a4ab608d23645e7171834b78b5c4ac2f2a..69eafbb7af3ae3728d5d59ee7543eea644bb2459 100644
+--- a/crates/ui-egui/src/grid.rs
++++ b/crates/ui-egui/src/grid.rs
+@@ -32,8 +32,10 @@ mod cell_paint;
+ mod cursor;
+ pub(crate) mod editor;
+ mod geo;
++mod ime_hold;
+ mod interact;
+ mod keyboard;
++pub(crate) use ime_hold::log_raw as ime_log_raw;
+ mod menus;
+ mod quadrant;
+ mod selection;
+diff --git a/crates/ui-egui/src/grid/ime_hold.rs b/crates/ui-egui/src/grid/ime_hold.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c09bfc3e5f6b6ecf2e613f58d2ea2326cc7c80a
+--- /dev/null
++++ b/crates/ui-egui/src/grid/ime_hold.rs
+@@ -0,0 +1,257 @@
++//! Text typed over a selected cell through an input method (Korean above all).
++//!
++//! Opening the in-cell editor moves keyboard focus off the grid, and egui interrupts the input
++//! method's composition on every focus change. A commit is no safe moment for that: the Korean
++//! input method commits a syllable only when the next one starts, so its commit arrives with the
++//! next syllable already composing, and the interrupt cancels it (#4335, #1627). Apple Korean can
++//! also compose without a preedit at all, each key replacing the syllable before the caret with
++//! a byte-counted deletion and a commit; an interrupt between two keys makes the next replacement
++//! miss its syllable.
++//!
++//! So the first preedit or commit over a selected cell opens the editor *without* the keyboard:
++//! the grid stays the input method's owner and writes the composition into the editor's text
++//! itself (preedit included, so it shows in the cell). Once nothing is composing, the first event
++//! the editor must handle (text, Enter, Backspace, an arrow, a shortcut) hands it the keyboard;
++//! an interrupt then cancels nothing.
++//!
++//! The hold lives in egui's memory, so this module is all the grid's keyboard handling needs.
++
++use super::SheetApp;
++
++/// The in-cell editor's widget id.
++fn cell_editor_id() -> egui::Id {
++    egui::Id::unique("gridcraft.cell_editor")
++}
++
++fn hold_id() -> egui::Id {
++    egui::Id::unique("gridcraft.ime_hold")
++}
++
++/// While the grid holds a composition: how many chars at the end of the in-cell editor's text are
++/// the input method's preedit.
++fn hold(ctx: &egui::Context) -> Option<usize> {
++    ctx.data(|d| d.get_temp::<usize>(hold_id()))
++}
++
++fn set_hold(ctx: &egui::Context, preedit: Option<usize>) {
++    ctx.data_mut(|d| {
++        if let Some(n) = preedit {
++            d.insert_temp(hold_id(), n);
++        } else {
++            d.remove::<usize>(hold_id());
++        }
++    });
++}
++
++/// Whether the grid holds a composition, which keeps the keyboard on the grid with the editor open.
++pub(super) fn holding(ctx: &egui::Context) -> bool {
++    hold(ctx).is_some()
++}
++
++/// At the start of the grid's keyboard handling: the diagnostics, and the end of a hold the grid
++/// no longer owns. Its edit ended (a click elsewhere committed it, preedit included, as Excel
++/// does) or the in-cell editor lost the keyboard to the formula bar or another field. The UI
++/// runtime interrupts the composition at the press that ends it and drops its late events until
++/// the OS has reset it.
++pub(super) fn before_keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response) {
++    log(app, ctx, resp);
++    if !holding(ctx) {
++        return;
++    }
++    let in_cell = app.editor.as_ref().is_some_and(|ed| !ed.from_formula_bar);
++    if !in_cell || ctx.memory(|m| m.focused()).is_some_and(|f| f != resp.id) {
++        release(app, ctx);
++    }
++}
++
++/// Stop holding: an edit still open takes the keyboard when it can, as one started by typing does.
++pub(super) fn release(app: &mut SheetApp, ctx: &egui::Context) {
++    if hold(ctx).is_some() {
++        set_hold(ctx, None);
++        if let Some(ed) = app.editor.as_mut() {
++            ed.request_focus = true;
++        }
++    }
++}
++
++/// Handle this frame's events while the grid holds a composition. Returns whether it holds one
++/// (and the frame is handled).
++pub(super) fn held(app: &mut SheetApp, ctx: &egui::Context) -> bool {
++    if !holding(ctx) {
++        return false;
++    }
++    held_composition(app, ctx, 0);
++    true
++}
++
++/// Open the in-cell editor for a composition typed over the selected cell, if `ev` starts one,
++/// and handle the frame from `ev` on, holding the composition. Returns whether the hold started
++/// (and the frame is handled).
++///
++/// The editor opens empty and the composition is written into it. `Event::Ime` and `Event::Text`
++/// are mutually exclusive for one keystroke, so a composition cannot double-insert a character.
++pub(super) fn start(app: &mut SheetApp, ctx: &egui::Context, ev: &egui::Event, after_shortcut: bool) -> bool {
++    let egui::Event::Ime(egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text)) = ev else { return false };
++    if after_shortcut || text.is_empty() || text == "\n" || text == "\r" {
++        return false;
++    }
++    app.begin_edit(Some(String::new()), false);
++    let Some(ed) = app.editor.as_mut() else { return false };
++    // The grid keeps the keyboard, and with it the input method, until nothing is composing.
++    ed.request_focus = false;
++    ed.sync_caret = false;
++    set_hold(ctx, Some(0));
++    let from = ctx.input(|i| i.events.iter().position(|e| e == ev)).unwrap_or(0);
++    held_composition(app, ctx, from);
++    true
++}
++
++/// The frame's events from `from` on, while the grid holds a composition.
++fn held_composition(app: &mut SheetApp, ctx: &egui::Context, from: usize) {
++    let events = ctx.input(|i| i.events.clone());
++    for (idx, ev) in events.iter().enumerate().skip(from) {
++        match ev {
++            egui::Event::Ime(ime) => hold_ime_event(app, ctx, ime),
++            ev if hold(ctx) == Some(0) && hands_over(ev) => {
++                hand_over(app, ctx, idx);
++                return;
++            }
++            // While composing, the input method owns the keyboard.
++            _ => {}
++        }
++    }
++}
++
++/// Apply one input method event to the held composition in the in-cell editor's text.
++fn hold_ime_event(app: &mut SheetApp, ctx: &egui::Context, ime: &egui::ImeEvent) {
++    let (Some(ed), Some(preedit)) = (app.editor.as_mut(), hold(ctx)) else { return };
++    let mut committed: Vec<char> = ed.text.chars().collect();
++    let composing: String = committed.split_off(committed.len().saturating_sub(preedit)).into_iter().collect();
++    let (added, preedit) = match ime {
++        egui::ImeEvent::Preedit { text, .. } if text != "\n" && text != "\r" => (text.as_str(), text.chars().count()),
++        egui::ImeEvent::Commit(text) if text != "\n" && text != "\r" => (text.as_str(), 0),
++        // Deletes committed text before the composition, which stays.
++        egui::ImeEvent::DeleteSurrounding { before_chars, .. } => {
++            committed.truncate(committed.len().saturating_sub(*before_chars));
++            (composing.as_str(), preedit)
++        }
++        egui::ImeEvent::DeleteSurroundingBytes { before_bytes, .. } => {
++            let mut text: String = committed.iter().collect();
++            let mut cut = text.len().saturating_sub(*before_bytes);
++            while !text.is_char_boundary(cut) {
++                cut -= 1;
++            }
++            text.truncate(cut);
++            committed = text.chars().collect();
++            (composing.as_str(), preedit)
++        }
++        _ => return,
++    };
++    ed.text = committed.into_iter().collect::<String>() + added;
++    ed.caret = ed.text.chars().count();
++    ed.anchor = ed.caret;
++    set_hold(ctx, Some(preedit));
++}
++
++/// Whether the in-cell editor must handle `ev`: text, a clipboard action, or a key it acts on.
++/// A plain character key does nothing of its own (its `Text` event types the character).
++fn hands_over(ev: &egui::Event) -> bool {
++    use egui::Key;
++    match ev {
++        egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => true,
++        egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
++            m.ctrl
++                || m.command
++                || m.alt
++                || matches!(
++                    key,
++                    Key::Enter
++                        | Key::Tab
++                        | Key::Escape
++                        | Key::Backspace
++                        | Key::Delete
++                        | Key::Insert
++                        | Key::ArrowUp
++                        | Key::ArrowDown
++                        | Key::ArrowLeft
++                        | Key::ArrowRight
++                        | Key::Home
++                        | Key::End
++                        | Key::PageUp
++                        | Key::PageDown
++                )
++                || key.name().strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok())
++        }
++        _ => false,
++    }
++}
++
++/// Give the in-cell editor the keyboard, with the caret after the held text, so that it handles
++/// the frame's events from `idx` on. It draws later in this pass; the events before `idx` are the
++/// composition, already in its text, and are dropped so it doesn't type them again.
++fn hand_over(app: &mut SheetApp, ctx: &egui::Context, idx: usize) {
++    set_hold(ctx, None);
++    let Some(ed) = app.editor.as_mut() else { return };
++    let caret = ed.text.chars().count();
++    (ed.caret, ed.anchor) = (caret, caret);
++    let id = cell_editor_id();
++    ctx.input_mut(|i| {
++        let n = idx.min(i.events.len());
++        i.events.drain(..n);
++    });
++    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
++    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(caret))));
++    state.store(ctx, id);
++    ctx.memory_mut(|m| m.request_focus(id));
++}
++
++/// Whether `GRIDCRAFT_IME_LOG` is set: input-method diagnostics go to stderr.
++fn log_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("GRIDCRAFT_IME_LOG").is_some())
++}
++
++/// The input-method, key and text events among `events`, for the diagnostics.
++fn log_events(events: &[egui::Event]) -> Vec<String> {
++    events
++        .iter()
++        .filter(|e| matches!(e, egui::Event::Ime(_) | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Key { pressed: true, .. }))
++        .map(|e| match e {
++            egui::Event::Key { key, modifiers, .. } => format!("Key({key:?}, {modifiers:?})"),
++            e => format!("{e:?}"),
++        })
++        .collect()
++}
++
++/// With `GRIDCRAFT_IME_LOG` set, print the input-method, key and text events the platform sent,
++/// before the UI runtime and egui see them.
++pub(crate) fn log_raw(raw: &egui::RawInput) {
++    if !log_on() {
++        return;
++    }
++    let events = log_events(&raw.events);
++    if !events.is_empty() {
++        eprintln!("[raw] events={events:?}");
++    }
++}
++
++/// With `GRIDCRAFT_IME_LOG` set, print this frame's input-method, key and text events as the grid
++/// gets them, with who has the keyboard and the edit as the frame found it.
++fn log(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response) {
++    if !log_on() {
++        return;
++    }
++    let events = ctx.input(|i| log_events(&i.events));
++    if events.is_empty() {
++        return;
++    }
++    let who = match ctx.memory(|m| m.focused()) {
++        Some(f) if f == resp.id => "grid",
++        Some(f) if f == cell_editor_id() => "cell-editor",
++        Some(f) if f == egui::Id::unique("gridcraft.formula_bar") => "formula-bar",
++        Some(_) => "other",
++        None => "none",
++    };
++    let text = app.editor.as_ref().map(|e| e.text.as_str());
++    eprintln!("[ime] keyboard={who} hold={:?} text={text:?} events={events:?}", hold(ctx));
++}
+diff --git a/crates/ui-egui/src/grid/keyboard.rs b/crates/ui-egui/src/grid/keyboard.rs
+index 393ae68b2d7559f43e1fa8409e623d4143c0f5de..a9fdb6fccbbf736bd4f3a99d653388e36ad19b90 100644
+--- a/crates/ui-egui/src/grid/keyboard.rs
++++ b/crates/ui-egui/src/grid/keyboard.rs
+@@ -10,7 +10,7 @@ use super::{CellRef, Drag, SelectionMode, Sheet, SheetApp, json};
+ fn keyboard_elsewhere(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response) -> bool {
+     // Focus left on an editor that no longer exists goes back to the grid.
+     let stale = [egui::Id::unique("gridcraft.cell_editor"), egui::Id::unique("gridcraft.formula_bar"), crate::text_box::editor_id()];
+-    let editing = app.editor.is_some() || app.text_box_editor.is_some();
++    let editing = (app.editor.is_some() && !super::ime_hold::holding(ctx)) || app.text_box_editor.is_some();
+     if !editing && ctx.memory(|m| m.focused()).is_some_and(|f| stale.contains(&f)) {
+         resp.request_focus();
+     }
+@@ -30,7 +30,9 @@ fn keyboard_elsewhere(app: &SheetApp, ctx: &egui::Context, resp: &egui::Response
+ 
+ /// Grid keyboard handling when no text field has focus.
+ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Response, geo: &Geo, sh: &Sheet) {
++    super::ime_hold::before_keyboard(app, ctx, resp);
+     if keyboard_elsewhere(app, ctx, resp) {
++        super::ime_hold::release(app, ctx);
+         return;
+     }
+     if ctx.memory(|m| m.focused()).is_none() {
+@@ -41,6 +43,9 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+         m.set_focus_lock_filter(resp.id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+     });
+     request_grid_ime(app, ctx, resp, geo, sh);
++    if super::ime_hold::held(app, ctx) {
++        return;
++    }
+     let events = grid_events(app, ctx, sh);
+     // A shortcut key that also types a character (Shift+Space sends Text(" ")) must not start an edit.
+     let shortcut_pressed = events.iter().any(|e| {
+@@ -54,7 +59,7 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
+     for ev in events {
+         // IME events are handled outside the match to keep this loop's complexity down. Any
+         // non-commit IME event (preedit, delete-surrounding) falls through to `_ => {}` below.
+-        if handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
++        if super::ime_hold::start(app, ctx, &ev, shortcut_pressed || shortcut_ran) {
+             return;
+         }
+         match ev {
+@@ -178,21 +183,6 @@ fn seed_editor(app: &mut SheetApp, text: String) {
+     }
+ }
+ 
+-/// Seed the editor from a finished composition, if `ev` is one.
+-///
+-/// Only `ImeEvent::Commit` is finished text; a preedit is the input method's in-progress
+-/// spelling and must not seed the editor. `Event::Ime` and `Event::Text` are mutually
+-/// exclusive for one keystroke, so accepting a commit cannot double-insert a character.
+-/// Returns whether the caller should stop handling this frame's events.
+-fn handle_ime_commit(app: &mut SheetApp, ev: &egui::Event, shortcut_pressed: bool, shortcut_ran: bool) -> bool {
+-    let egui::Event::Ime(egui::ImeEvent::Commit(text)) = ev else { return false };
+-    if shortcut_pressed || shortcut_ran || text.is_empty() {
+-        return false;
+-    }
+-    seed_editor(app, text.clone());
+-    true
+-}
+-
+ /// Ask the OS to route keystrokes through the input method while the grid owns keyboard input.
+ ///
+ /// egui enables IME only for a widget that publishes `PlatformOutput::ime` in that frame. The
