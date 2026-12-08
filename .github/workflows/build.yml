@@ -84,6 +84,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG 릴리스가 이미 있어 건너뜁니다." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # 빌드 중에 main이 바뀌면 이 커밋에는 브랜치가 없어 릴리스를 만들 수 없습니다.
+          # 수정 내용(patches, build.sh)이 같으면 최신 main에 붙이고, 다르면 다음 빌드에 맡깁니다.
+          target="$GITHUB_SHA"
+          git fetch --quiet --depth=1 origin main
+          head="$(git rev-parse FETCH_HEAD)"
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            if git diff --quiet "$GITHUB_SHA" "$head" -- patches build.sh; then
+              target="$head"
+            else
+              echo "빌드 중에 수정 내용이 바뀌어 릴리스를 건너뜁니다. 다음 빌드가 올립니다." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
           version="$(cat dist/VERSION)"
           commit="$(cat dist/GRIDCRAFT_COMMIT)"
           cat > dist/notes.md <<EOF
@@ -96,7 +113,7 @@ jobs:
 
           Apple Silicon(M1 이후) 맥 전용입니다. 공식 GridCraft와 별도로 설치되며, 앱 안의 업데이트는 설치하지 마십시오(공식판으로 바뀌어 수정 사항이 사라질 수 있습니다).
           EOF
-          gh release create "$TAG" dist/*.zip --title "GridCraft ${version} 한글 수정판" --notes-file dist/notes.md --target "$GITHUB_SHA"
+          gh release create "$TAG" dist/*.zip --title "GridCraft ${version} 한글 수정판" --notes-file dist/notes.md --target "$target"
       - name: 실패 알림
         if: failure()
         env:
